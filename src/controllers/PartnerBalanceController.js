@@ -1,6 +1,16 @@
 // src/controllers/PartnerBalanceController.js
 import PartnerBalanceService from '../services/PartnerBalanceService.js';
 
+// 409 : l'opération est possible mais rend un partenaire débiteur
+// → le frontend affiche un avertissement et demande confirmation
+const sendConfirmationRequired = (res, error) =>
+  res.status(409).json({
+    success: false,
+    code:    'CONFIRMATION_REQUISE',
+    message: error.message,
+    data:    error.details ?? null,
+  });
+
 class PartnerBalanceController {
 
   // ─────────────────────────────────────────────────────────────────
@@ -169,18 +179,20 @@ class PartnerBalanceController {
   // ─────────────────────────────────────────────────────────────────
   // PATCH /api/partner-balance/transaction/:transactionId/montant
   //
-  // Body : { montant: number }
+  // Body : { montant: number, confirmerDecouvert?: boolean }
   // Auth : ADMIN ou SUPERVISEUR propriétaire
   //
   // Comportement :
   //   - Modifie le montant de la transaction
   //   - Si superviseur impliqué → recompute snapshot → card mise à jour
   //   - Si transaction admin directe → impact historique partenaire uniquement
+  //   - Si transfert entre partenaires → modifie les deux côtés
+  //     (409 CONFIRMATION_REQUISE si quelqu'un passe en négatif)
   // ─────────────────────────────────────────────────────────────────
   async updateTransactionMontant(req, res) {
     try {
       const { transactionId } = req.params;
-      const { montant }       = req.body;
+      const { montant, confirmerDecouvert } = req.body;
       const requesterId       = req.user?.id;
 
       if (!requesterId)
@@ -199,7 +211,8 @@ class PartnerBalanceController {
       const result = await PartnerBalanceService.updateTransactionMontant(
         transactionId,
         montantFloat,
-        requesterId
+        requesterId,
+        { confirmerDecouvert: confirmerDecouvert === true }
       );
 
       res.json({
@@ -209,17 +222,94 @@ class PartnerBalanceController {
       });
 
     } catch (error) {
+      console.error('❌ [UPDATE MONTANT]', error?.code ?? '', error?.message ?? error);
+      if (error?.code === 'CONFIRMATION_REQUISE') return sendConfirmationRequired(res, error);
+      const msg    = String(error?.message ?? '');
       const status =
-        error.message.includes('introuvable') ? 404 :
-        error.message.includes('Permission')  ? 403 :
-        error.message.includes('supprimée')   ? 409 :
-        error.message.includes('identique')   ? 400 : 400;
-      res.status(status).json({ success: false, message: error.message });
+        msg.includes('introuvable') ? 404 :
+        msg.includes('Permission')  ? 403 :
+        msg.includes('supprimé')    ? 409 : 400;
+      res.status(status).json({ success: false, message: msg || 'Erreur lors de la modification' });
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // POST /api/partner-balance/transfer
+  //
+  // Body : { sourcePartenaireId, destPartenaireId, montant,
+  //          commentaire?, confirmerDecouvert? }
+  // Auth : ADMIN uniquement
+  //
+  // ✅ Autorisé même si le solde de la source est insuffisant : son solde
+  //    passe en négatif ("la source te doit X")
+  // ✅ Dans ce cas, confirmerDecouvert: true est OBLIGATOIRE,
+  //    sinon 409 CONFIRMATION_REQUISE (rien n'est créé)
+  // ✅ Crée un retrait chez la source + un dépôt chez le destinataire (atomique)
+  // ✅ Aucun impact sur les cards superviseurs
+  // ─────────────────────────────────────────────────────────────────
+  async transferBetweenPartners(req, res) {
+    try {
+      const { sourcePartenaireId, destPartenaireId, montant, commentaire, confirmerDecouvert } = req.body;
+      const adminId = req.user?.id;
+
+      if (!adminId)
+        return res.status(401).json({ success: false, message: 'Non authentifié' });
+
+      if (!sourcePartenaireId || !destPartenaireId)
+        return res.status(400).json({
+          success: false,
+          message: 'Partenaire source et partenaire destinataire requis'
+        });
+
+      if (sourcePartenaireId === destPartenaireId)
+        return res.status(400).json({
+          success: false,
+          message: 'Le partenaire source et le destinataire doivent être différents'
+        });
+
+      const montantFloat = parseFloat(montant);
+      if (!montant || isNaN(montantFloat) || montantFloat <= 0)
+        return res.status(400).json({
+          success: false,
+          message: 'Montant invalide — doit être un nombre positif'
+        });
+
+      if (commentaire && commentaire.trim().length > 200)
+        return res.status(400).json({
+          success: false,
+          message: 'Commentaire trop long — maximum 200 caractères'
+        });
+
+      const result = await PartnerBalanceService.createPartnerTransfer(
+        adminId,
+        sourcePartenaireId,
+        destPartenaireId,
+        montantFloat,
+        commentaire ?? null,
+        confirmerDecouvert === true      // ← confirmation explicite du découvert
+      );
+
+      res.status(201).json({
+        success: true,
+        message: result.message,
+        data: result
+      });
+
+    } catch (error) {
+      // Affiche la vraie erreur dans le terminal du backend
+      console.error('❌ [TRANSFER]', error?.code ?? '', error?.message ?? error);
+      if (error?.code === 'CONFIRMATION_REQUISE') return sendConfirmationRequired(res, error);
+      const msg    = String(error?.message ?? '');
+      const status =
+        msg.includes('introuvable') ? 404 :
+        msg.includes('suspendu')    ? 403 : 400;
+      res.status(status).json({ success: false, message: msg || 'Erreur lors du transfert' });
     }
   }
 
   // ─────────────────────────────────────────────────────────────────
   // DELETE /api/partner-balance/transaction/:transactionId
+  //        ?confirmerDecouvert=true
   //
   // Auth : ADMIN ou SUPERVISEUR propriétaire
   //
@@ -227,6 +317,8 @@ class PartnerBalanceController {
   //   - Suppression LOGIQUE → préfixe [SUPPRIMÉ] dans la description
   //   - Si superviseur impliqué → recompute snapshot → card mise à jour
   //   - Si transaction admin directe → aucun impact sur les cards
+  //   - Si transfert entre partenaires → supprime les deux côtés
+  //     (409 CONFIRMATION_REQUISE si le destinataire passe en négatif)
   // ─────────────────────────────────────────────────────────────────
   async deleteTransaction(req, res) {
     try {
@@ -238,7 +330,8 @@ class PartnerBalanceController {
 
       const result = await PartnerBalanceService.deleteTransaction(
         transactionId,
-        requesterId
+        requesterId,
+        { confirmerDecouvert: req.query.confirmerDecouvert === 'true' }
       );
 
       res.json({
@@ -248,12 +341,15 @@ class PartnerBalanceController {
       });
 
     } catch (error) {
+      console.error('❌ [DELETE TX]', error?.code ?? '', error?.message ?? error);
+      if (error?.code === 'CONFIRMATION_REQUISE') return sendConfirmationRequired(res, error);
+      const msg    = String(error?.message ?? '');
       const status =
-        error.message.includes('introuvable')    ? 404 :
-        error.message.includes('Permission')     ? 403 :
-        error.message.includes('Vous ne pouvez') ? 403 :
-        error.message.includes('déjà supprimée') ? 409 : 400;
-      res.status(status).json({ success: false, message: error.message });
+        msg.includes('introuvable')    ? 404 :
+        msg.includes('Permission')     ? 403 :
+        msg.includes('Vous ne pouvez') ? 403 :
+        msg.includes('déjà supprimé')  ? 409 : 400;
+      res.status(status).json({ success: false, message: msg || 'Erreur lors de la suppression' });
     }
   }
 }

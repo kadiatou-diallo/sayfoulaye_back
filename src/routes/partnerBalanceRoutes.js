@@ -70,5 +70,6 @@ router.post(
   requireAdmin,
   PartnerBalanceController.createAdminDirectTransaction.bind(PartnerBalanceController)
 );
+router.post('/transfer',  PartnerBalanceController.transferBetweenPartners.bind(PartnerBalanceController));
 
 export default router;

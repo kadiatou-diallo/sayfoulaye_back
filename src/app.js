@@ -8,6 +8,8 @@ import helmet from 'helmet';
 // Import des routes
 import userRoutes from './routes/userRoutes.js';
 import TransactionRoute from './routes/transactionRoutes.js';
+import PastTransactionRoute from './routes/pastTransaction.routes.js';
+import dateRangeRoutes from './routes/dateRange.routes.js';
 import RecentTransactionRoutes from './routes/recentTransactionRoutes.js';
 import AccountLines from './routes/accountLines.js';
 import AccountTypes from './routes/accoutTypeRoutes.js';
@@ -37,7 +39,8 @@ const corsOptions = {
       'https://koula.telly-tech.com',
       'https://fancy-voice-ad1a.kadiatoutelly685.workers.dev',
       'https://app-tellytech.vercel.app', // ← ajoute aussi ça
-       'https://app-tellytech-oair.vercel.app'
+       'https://app-tellytech-oair.vercel.app',
+       'https://sayfoulaye-back.vercel.app'
     ];
     
     // Autoriser les requêtes sans origine (Postman, curl, etc.)
@@ -182,6 +185,8 @@ app.use('/api/recent', RecentTransactionRoutes);
 app.use('/api/account-lines', AccountLines);
 app.use('/api/accountype',  AccountTypes);  
 app.use('/api/partner-balance', partner);
+app.use('/api/transactions',    PastTransactionRoute);
+app.use('/api/transactions', dateRangeRoutes);   // ← AJOUT
  
 
 // Route de test auth
